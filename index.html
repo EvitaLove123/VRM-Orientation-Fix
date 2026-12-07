@@ -81,7 +81,7 @@ button.secondary,.fileBtn.secondary{background:var(--pale);color:#315eb9;border:
 <h2 class="sectionTitle">Bind Pose · Skin / Mesh / Skeleton</h2>
 <p class="small">Rebuild inverse bind matrices from the current skeleton pose. This updates the skinning bind data used by the mesh when the VRM is exported.</p>
 <div class="controls">
-<label class="small"><input id="bindAllSkins" type="checkbox" checked> Apply to every skinned mesh / skin</label>
+<p class="small">All skin definitions in the loaded VRM are processed.</p>
 <div class="row"><button id="applyBindPose">Apply Bind Pose</button><button class="secondary" id="resetJointEdits">Reset joint edits</button></div>
 <div class="status" id="bindStatus">Load a VRM with a skinned mesh to enable bind-pose processing.</div>
 </div>
@@ -305,7 +305,7 @@ function makeAdjustedVrm(){
    const stride=bv.byteStride||64,base=(bv.byteOffset||0)+(accessor.byteOffset||0);
    for(let j=0;j<(skin.joints||[]).length;j++){
     const nodeIndex=skin.joints[j],bone=boneObjects.find(o=>currentGltf.parser.associations.get(o)?.nodes===nodeIndex);if(!bone)continue;
-    bone.updateWorldMatrix(true,false);const inv=bone.matrixWorld.clone().invert(),arr=inv.toArray(),off=base+j*stride;
+    bone.updateWorldMatrix(true,false);const jointWorld=pivot.matrixWorld.clone().invert().multiply(bone.matrixWorld);const inv=jointWorld.invert(),arr=inv.toArray(),off=base+j*stride;
     if(off+64>bin.bytes.length)continue;
     const dv=new DataView(bin.bytes.buffer,bin.bytes.byteOffset,bin.bytes.byteLength);arr.forEach((v,k)=>dv.setFloat32(off+k*4,v,true));
    }
