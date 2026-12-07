@@ -78,8 +78,8 @@ button.secondary,.fileBtn.secondary{background:var(--pale);color:#315eb9;border:
 </section>
 
 <section class="card">
-<h2 class="sectionTitle">Bind Pose · Skin / Mesh / Skeleton</h2>
-<p class="small">Rebuild inverse bind matrices from the current skeleton pose. This updates the skinning bind data used by the mesh when the VRM is exported.</p>
+<h2 class="sectionTitle">Bind Pose · Preserve Original Mesh</h2>
+<p class="small">Rebuild VRM 0.x inverse bind matrices relative to the current mesh transform. Mesh geometry and skin weights are not modified.</p>
 <div class="controls">
 <p class="small">All skin definitions in the loaded VRM are processed.</p>
 <div class="row"><button id="applyBindPose">Apply Bind Pose</button><button class="secondary" id="resetJointEdits">Reset joint edits</button></div>
@@ -241,21 +241,28 @@ document.getElementById('resetJointEdits').onclick=()=>{
 };
 function applyBindPose(){
  if(!currentGltf||!currentVrm){setStatus('Load a VRM first.','warn');return}
+ if(String(currentVrm.meta?.metaVersion||'0')!=='0'){setStatus('Apply Bind Pose is available for VRM 0.x files only.','warn');return}
  const gltfJson=currentGltf.parser.json, skins=gltfJson.skins||[];
  if(!skins.length){setStatus('No glTF skin definitions were found in this VRM.','warn');return}
- let updated=0,missing=0;
- for(const skin of skins){
-  if(!Array.isArray(skin.joints))continue;
+ let updated=0,missing=0,meshCount=0;
+ for(let si=0;si<skins.length;si++){
+  const skin=skins[si];if(!Array.isArray(skin.joints))continue;
+  const matchingMeshes=meshObjects.filter(mesh=>{
+   const nodeIndex=currentGltf.parser.associations.get(mesh)?.nodes;
+   return mesh.isSkinnedMesh&&Number.isInteger(nodeIndex)&&gltfJson.nodes?.[nodeIndex]?.skin===si;
+  });
+  if(!matchingMeshes.length)continue;
+  meshCount+=matchingMeshes.length;
   for(const nodeIndex of skin.joints){
    const bone=boneObjects.find(o=>currentGltf.parser.associations.get(o)?.nodes===nodeIndex);
    if(!bone){missing++;continue}
    bone.updateWorldMatrix(true,false);updated++;
   }
  }
- if(!updated){setStatus('No matching skeleton joints could be resolved for the skin bind pose.','warn');return}
- bindPoseRequested=true;bindPoseStatus='Bind pose matrices will be rebuilt during export';
- document.getElementById('bindStatus').textContent=updated+' joint transforms resolved; '+missing+' unresolved. Export to write the updated inverse bind matrices.';
- setStatus('Bind Pose prepared for '+updated+' joints. Download the VRM to write the updated skin bind matrices.','good');
+ if(!updated||!meshCount){setStatus('Could not match the VRM skin joints with a skinned body mesh.','warn');return}
+ bindPoseRequested=true;bindPoseStatus='Bind matrices will be rebuilt relative to the current mesh transform';
+ document.getElementById('bindStatus').textContent=updated+' joints and '+meshCount+' skinned mesh node(s) matched. The exported body mesh and weights are kept unchanged; bind matrices are recalculated against the current mesh transform.'+(missing?' '+missing+' joints could not be resolved.':'');
+ setStatus('VRM 0.x Bind Pose prepared. Mesh geometry and skin weights will remain unchanged; export to write the corrected bind matrices.','good');
 }
 document.getElementById('applyBindPose').onclick=applyBindPose;
 function applyIndependentScale(kind,value){
@@ -295,19 +302,37 @@ function makeAdjustedVrm(){
  if(!rootIndices.size)throw new Error('No scene root nodes were found to apply the adjustment.');
  for(const index of rootIndices){const node=json.nodes[index];if(!node)continue;let base;if(node.matrix)base=new THREE.Matrix4().fromArray(node.matrix);else{const t=new THREE.Vector3(...(node.translation||[0,0,0]));const q=new THREE.Quaternion(...(node.rotation||[0,0,0,1]));const sc=new THREE.Vector3(...(node.scale||[1,1,1]));base=new THREE.Matrix4().compose(t,q,sc);}const combined=adjustment.clone().multiply(base);node.matrix=combined.toArray();delete node.translation;delete node.rotation;delete node.scale;}
  const encoder=new TextEncoder();let jsonBytes=encoder.encode(JSON.stringify(json));const paddedJsonLength=Math.ceil(jsonBytes.length/4)*4;const paddedJson=new Uint8Array(paddedJsonLength);paddedJson.fill(0x20);paddedJson.set(jsonBytes);
- // Rebuild inverseBindMatrices from the current joint world transforms when requested.
+ // Rebuild inverseBindMatrices relative to the associated mesh node.
+ // glTF skinning uses inverse(meshWorld) * jointWorld * inverseBindMatrix.
+ // Therefore IBM = inverse(jointWorld) * meshWorld makes the current mesh pose
+ // the bind pose without changing vertex positions, geometry, or skin weights.
  if(bindPoseRequested){
+  const bin=chunks.find(c=>c.type===0x004e4942);
+  if(!bin)throw new Error('The VRM has no binary buffer for inverse bind matrices.');
   const skins=json.skins||[];
-  for(const skin of skins){
-   const accessorIndex=skin.inverseBindMatrices;if(!Number.isInteger(accessorIndex))continue;
-   const accessor=json.accessors?.[accessorIndex],bv=accessor&&json.bufferViews?.[accessor.bufferView];if(!accessor||!bv)continue;
-   const bin=chunks.find(c=>c.type===0x004e4942);if(!bin)continue;
+  for(let si=0;si<skins.length;si++){
+   const skin=skins[si],accessorIndex=skin.inverseBindMatrices;
+   if(!Number.isInteger(accessorIndex))continue;
+   const accessor=json.accessors?.[accessorIndex],bv=accessor&&json.bufferViews?.[accessor.bufferView];
+   if(!accessor||!bv)throw new Error('A skin inverse-bind-matrix accessor is invalid.');
+   const mesh=meshObjects.find(object=>{
+    const nodeIndex=currentGltf.parser.associations.get(object)?.nodes;
+    return object.isSkinnedMesh&&Number.isInteger(nodeIndex)&&json.nodes?.[nodeIndex]?.skin===si;
+   });
+   if(!mesh)throw new Error('No skinned mesh node was found for skin '+si+'.');
+   mesh.updateWorldMatrix(true,false);
+   const meshWorld=mesh.matrixWorld.clone();
    const stride=bv.byteStride||64,base=(bv.byteOffset||0)+(accessor.byteOffset||0);
+   const dv=new DataView(bin.bytes.buffer,bin.bytes.byteOffset,bin.bytes.byteLength);
    for(let j=0;j<(skin.joints||[]).length;j++){
-    const nodeIndex=skin.joints[j],bone=boneObjects.find(o=>currentGltf.parser.associations.get(o)?.nodes===nodeIndex);if(!bone)continue;
-    bone.updateWorldMatrix(true,false);const jointWorld=pivot.matrixWorld.clone().invert().multiply(bone.matrixWorld);const inv=jointWorld.invert(),arr=inv.toArray(),off=base+j*stride;
-    if(off+64>bin.bytes.length)continue;
-    const dv=new DataView(bin.bytes.buffer,bin.bytes.byteOffset,bin.bytes.byteLength);arr.forEach((v,k)=>dv.setFloat32(off+k*4,v,true));
+    const nodeIndex=skin.joints[j];
+    const bone=boneObjects.find(object=>currentGltf.parser.associations.get(object)?.nodes===nodeIndex);
+    if(!bone)continue;
+    bone.updateWorldMatrix(true,false);
+    const inverseBind=bone.matrixWorld.clone().invert().multiply(meshWorld);
+    const values=inverseBind.toArray(),off=base+j*stride;
+    if(off+64>bin.bytes.length)throw new Error('Inverse bind matrix buffer range is invalid.');
+    values.forEach((value,k)=>dv.setFloat32(off+k*4,value,true));
    }
   }
  }
