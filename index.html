@@ -78,6 +78,35 @@ button.secondary,.fileBtn.secondary{background:var(--pale);color:#315eb9;border:
 </section>
 
 <section class="card">
+<h2 class="sectionTitle">Bind Pose · Skin / Mesh / Skeleton</h2>
+<p class="small">Rebuild inverse bind matrices from the current skeleton pose. This updates the skinning bind data used by the mesh when the VRM is exported.</p>
+<div class="controls">
+<label class="small"><input id="bindAllSkins" type="checkbox" checked> Apply to every skinned mesh / skin</label>
+<div class="row"><button id="applyBindPose">Apply Bind Pose</button><button class="secondary" id="resetJointEdits">Reset joint edits</button></div>
+<div class="status" id="bindStatus">Load a VRM with a skinned mesh to enable bind-pose processing.</div>
+</div>
+</section>
+<section class="card">
+<h2 class="sectionTitle">Joint A / B Adjustment</h2>
+<p class="small">Choose two bones and adjust their local positions. Changes are applied to the selected bones and included in the exported VRM.</p>
+<div class="controls">
+<div><label class="small" for="jointA">Joint A</label><select id="jointA" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:10px"></select></div>
+<div><label class="small" for="jointB">Joint B</label><select id="jointB" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:10px"></select></div>
+<div class="controlRow"><label for="jointOffset">Offset</label><input id="jointOffset" type="range" min="-0.5" max="0.5" step="0.005" value="0"><output id="jointOffsetValue">0.000</output></div>
+<div class="row"><button class="secondary" id="moveJointA">Move A</button><button class="secondary" id="moveJointB">Move B</button></div>
+<p class="small">Offset is applied along the selected bone's local Y axis. Use negative values to move in the opposite direction.</p>
+</div>
+</section>
+<section class="card">
+<h2 class="sectionTitle">Independent Scale</h2>
+<div class="controls">
+<div class="controlRow"><label for="meshScale">Mesh</label><input id="meshScale" type="range" min="0.1" max="3" step="0.01" value="1"><output id="meshScaleValue">1.00</output></div>
+<div class="controlRow"><label for="skeletonScale">Skeleton</label><input id="skeletonScale" type="range" min="0.1" max="3" step="0.01" value="1"><output id="skeletonScaleValue">1.00</output></div>
+<div class="row"><button class="secondary" id="resetIndependentScale">Reset mesh / skeleton</button></div>
+<p class="small">Mesh scale affects the selected mesh. Skeleton scale affects the skeleton root hierarchy. Recheck skin deformation after changing either value.</p>
+</div>
+</section>
+<section class="card">
 <h2 class="sectionTitle">Quick checks</h2>
 <div id="status" class="status">Load a VRM file to begin. Your file stays on this device.</div>
 <div style="height:10px"></div>
@@ -152,7 +181,7 @@ function populateEditLists(gltf){
  gltf.scene.traverse(o=>{const a=gltf.parser.associations.get(o);if(o.isMesh&&a&&Number.isInteger(a.nodes)){meshObjects.push(o);const op=document.createElement('option');op.value=meshObjects.length-1;op.textContent=o.name||('Mesh '+meshObjects.length);ms.appendChild(op);}if(o.isBone&&a&&Number.isInteger(a.nodes)){boneObjects.push(o);const op=document.createElement('option');op.value=boneObjects.length-1;op.textContent=o.name||('Bone '+boneObjects.length);bs.appendChild(op);}});
  if(!meshObjects.length)ms.innerHTML='<option value="">No mesh nodes found</option>';
  if(!boneObjects.length)bs.innerHTML='<option value="">No skeleton bones found</option>';
- transformControls.detach();
+ transformControls.detach();fillJointMenus();
 }
 document.getElementById('attachGizmo').onclick=attachEditGizmo;
 document.getElementById('detachGizmo').onclick=()=>transformControls.detach();
@@ -185,6 +214,72 @@ document.getElementById('zero').onclick=()=>setRot(0,0,0);
 document.getElementById('resetView').onclick=()=>{viewYaw=0;viewPitch=0;zoom=4.5};
 document.getElementById('ground').onclick=()=>{if(!currentVrm)return;const box=new THREE.Box3().setFromObject(pivot);pivot.position.y-=box.min.y;setStatus('Ground alignment applied. Download VRM to save this adjustment.','good')};
 document.getElementById('center').onclick=()=>{if(!currentVrm)return;const box=new THREE.Box3().setFromObject(currentVrm.scene);const c=box.getCenter(new THREE.Vector3());pivot.position.x-=c.x;pivot.position.z-=c.z;setStatus('Preview centered. Download VRM to save this adjustment.','good')};
+
+// Bind-pose and independent joint/scale editing.
+let bindPoseRequested=false, bindPoseStatus='Not applied';
+const initialBoneTransforms=new Map(), initialMeshScales=new Map(), initialSkeletonScales=new Map();
+function fillJointMenus(){
+ const a=document.getElementById('jointA'),b=document.getElementById('jointB');a.innerHTML='';b.innerHTML='';
+ boneObjects.forEach((bone,i)=>{for(const select of [a,b]){const opt=document.createElement('option');opt.value=i;opt.textContent=bone.name||('Bone '+(i+1));select.appendChild(opt)}});
+ if(boneObjects.length>1)b.selectedIndex=1;
+}
+function getSelectedBone(id){return boneObjects[Number(document.getElementById(id).value)]||null}
+function rememberBone(b){if(b&&!initialBoneTransforms.has(b))initialBoneTransforms.set(b,{position:b.position.clone(),quaternion:b.quaternion.clone(),scale:b.scale.clone()})}
+function applyJointOffset(which){
+ const bone=getSelectedBone(which==='A'?'jointA':'jointB');if(!bone){setStatus('Select a valid bone for Joint '+which+'.','warn');return}
+ rememberBone(bone);const v=Number(document.getElementById('jointOffset').value);
+ bone.position.y+=v;bone.updateMatrix();bone.updateMatrixWorld(true);editedObjects.add(bone);
+ document.getElementById('jointOffsetValue').textContent=v.toFixed(3);
+ setStatus('Joint '+which+' offset applied. The updated bone transform will be exported.','good');
+}
+document.getElementById('moveJointA').onclick=()=>applyJointOffset('A');
+document.getElementById('moveJointB').onclick=()=>applyJointOffset('B');
+document.getElementById('jointOffset').addEventListener('input',e=>document.getElementById('jointOffsetValue').textContent=Number(e.target.value).toFixed(3));
+document.getElementById('resetJointEdits').onclick=()=>{
+ for(const [bone,t] of initialBoneTransforms){bone.position.copy(t.position);bone.quaternion.copy(t.quaternion);bone.scale.copy(t.scale);bone.updateMatrix();bone.updateMatrixWorld(true);editedObjects.add(bone)}
+ initialBoneTransforms.clear();bindPoseRequested=false;setStatus('Joint edits reset to the loaded pose.','good');
+};
+function applyBindPose(){
+ if(!currentGltf||!currentVrm){setStatus('Load a VRM first.','warn');return}
+ const gltfJson=currentGltf.parser.json, skins=gltfJson.skins||[];
+ if(!skins.length){setStatus('No glTF skin definitions were found in this VRM.','warn');return}
+ let updated=0,missing=0;
+ for(const skin of skins){
+  if(!Array.isArray(skin.joints))continue;
+  for(const nodeIndex of skin.joints){
+   const bone=boneObjects.find(o=>currentGltf.parser.associations.get(o)?.nodes===nodeIndex);
+   if(!bone){missing++;continue}
+   bone.updateWorldMatrix(true,false);updated++;
+  }
+ }
+ if(!updated){setStatus('No matching skeleton joints could be resolved for the skin bind pose.','warn');return}
+ bindPoseRequested=true;bindPoseStatus='Bind pose matrices will be rebuilt during export';
+ document.getElementById('bindStatus').textContent=updated+' joint transforms resolved; '+missing+' unresolved. Export to write the updated inverse bind matrices.';
+ setStatus('Bind Pose prepared for '+updated+' joints. Download the VRM to write the updated skin bind matrices.','good');
+}
+document.getElementById('applyBindPose').onclick=applyBindPose;
+function applyIndependentScale(kind,value){
+ const v=Number(value),out=document.getElementById(kind+'ScaleValue');out.textContent=v.toFixed(2);
+ if(kind==='mesh'){
+  const mesh=meshObjects[Number(document.getElementById('meshSelect').value)];
+  if(!mesh)return;
+  if(!initialMeshScales.has(mesh))initialMeshScales.set(mesh,mesh.scale.clone());
+  const base=initialMeshScales.get(mesh);mesh.scale.copy(base).multiplyScalar(v);mesh.updateMatrix();mesh.updateMatrixWorld(true);editedObjects.add(mesh);
+ }else{
+  const roots=boneObjects.filter(b=>!b.parent?.isBone);
+  for(const root of roots){if(!initialSkeletonScales.has(root))initialSkeletonScales.set(root,root.scale.clone());root.scale.copy(initialSkeletonScales.get(root)).multiplyScalar(v);root.updateMatrix();root.updateMatrixWorld(true);editedObjects.add(root)}
+ }
+}
+document.getElementById('meshScale').addEventListener('input',e=>applyIndependentScale('mesh',e.target.value));
+document.getElementById('skeletonScale').addEventListener('input',e=>applyIndependentScale('skeleton',e.target.value));
+document.getElementById('resetIndependentScale').onclick=()=>{
+ for(const [o,v] of initialMeshScales){o.scale.copy(v);o.updateMatrix();o.updateMatrixWorld(true);editedObjects.add(o)}
+ for(const [o,v] of initialSkeletonScales){o.scale.copy(v);o.updateMatrix();o.updateMatrixWorld(true);editedObjects.add(o)}
+ initialMeshScales.clear();initialSkeletonScales.clear();
+ document.getElementById('meshScale').value=1;document.getElementById('meshScaleValue').textContent='1.00';document.getElementById('skeletonScale').value=1;document.getElementById('skeletonScaleValue').textContent='1.00';
+ setStatus('Independent mesh and skeleton scales reset.','good');
+};
+
 function makeAdjustedVrm(){
  if(!originalBuffer||!currentVrm)throw new Error('Load a VRM first.');
  const src=new Uint8Array(originalBuffer);const view=new DataView(originalBuffer);
@@ -200,6 +295,22 @@ function makeAdjustedVrm(){
  if(!rootIndices.size)throw new Error('No scene root nodes were found to apply the adjustment.');
  for(const index of rootIndices){const node=json.nodes[index];if(!node)continue;let base;if(node.matrix)base=new THREE.Matrix4().fromArray(node.matrix);else{const t=new THREE.Vector3(...(node.translation||[0,0,0]));const q=new THREE.Quaternion(...(node.rotation||[0,0,0,1]));const sc=new THREE.Vector3(...(node.scale||[1,1,1]));base=new THREE.Matrix4().compose(t,q,sc);}const combined=adjustment.clone().multiply(base);node.matrix=combined.toArray();delete node.translation;delete node.rotation;delete node.scale;}
  const encoder=new TextEncoder();let jsonBytes=encoder.encode(JSON.stringify(json));const paddedJsonLength=Math.ceil(jsonBytes.length/4)*4;const paddedJson=new Uint8Array(paddedJsonLength);paddedJson.fill(0x20);paddedJson.set(jsonBytes);
+ // Rebuild inverseBindMatrices from the current joint world transforms when requested.
+ if(bindPoseRequested){
+  const skins=json.skins||[];
+  for(const skin of skins){
+   const accessorIndex=skin.inverseBindMatrices;if(!Number.isInteger(accessorIndex))continue;
+   const accessor=json.accessors?.[accessorIndex],bv=accessor&&json.bufferViews?.[accessor.bufferView];if(!accessor||!bv)continue;
+   const bin=chunks.find(c=>c.type===0x004e4942);if(!bin)continue;
+   const stride=bv.byteStride||64,base=(bv.byteOffset||0)+(accessor.byteOffset||0);
+   for(let j=0;j<(skin.joints||[]).length;j++){
+    const nodeIndex=skin.joints[j],bone=boneObjects.find(o=>currentGltf.parser.associations.get(o)?.nodes===nodeIndex);if(!bone)continue;
+    bone.updateWorldMatrix(true,false);const inv=bone.matrixWorld.clone().invert(),arr=inv.toArray(),off=base+j*stride;
+    if(off+64>bin.bytes.length)continue;
+    const dv=new DataView(bin.bytes.buffer,bin.bytes.byteOffset,bin.bytes.byteLength);arr.forEach((v,k)=>dv.setFloat32(off+k*4,v,true));
+   }
+  }
+ }
  const totalLength=12+8+paddedJson.length+chunks.reduce((n,c)=>n+8+c.bytes.length,0);const out=new Uint8Array(totalLength);const outView=new DataView(out.buffer);outView.setUint32(0,0x46546c67,true);outView.setUint32(4,2,true);outView.setUint32(8,totalLength,true);let p=12;outView.setUint32(p,paddedJson.length,true);outView.setUint32(p+4,0x4e4f534a,true);out.set(paddedJson,p+8);p+=8+paddedJson.length;
  for(const chunk of chunks){outView.setUint32(p,chunk.bytes.length,true);outView.setUint32(p+4,chunk.type,true);out.set(chunk.bytes,p+8);p+=8+chunk.bytes.length;}
  return out;
@@ -224,7 +335,7 @@ document.getElementById('file').addEventListener('change',async e=>{
   details.textContent='Format: '+(vrm.meta?.metaVersion||'VRM')+' · Approx. dimensions: '+size.x.toFixed(2)+' × '+size.y.toFixed(2)+' × '+size.z.toFixed(2)+' · File: '+(file.size/1048576).toFixed(2)+' MB';
   let note='Model loaded. Inspect its facing direction, vertical axis and contact with the grid.';
   if(size.y<size.x||size.y<size.z)note+=' The bounding box is wider/deeper than it is tall; check whether the model is lying sideways. This is only a heuristic.';
-  setStatus(note,size.y<size.x||size.y<size.z?'warn':'good');
+  fillJointMenus();document.getElementById('bindStatus').textContent=(gltf.parser.json.skins||[]).length+' skin definition(s) detected.';bindPoseRequested=false;initialBoneTransforms.clear();initialMeshScales.clear();initialSkeletonScales.clear();setStatus(note,size.y<size.x||size.y<size.z?'warn':'good');
  }catch(err){console.error(err);setStatus('Could not load this VRM: '+err.message,'warn')}
 });
 </script>
